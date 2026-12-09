@@ -342,7 +342,7 @@ def process_applicant_submission(s3, bucket, region, name, id_num, declared_sal,
     return case_record, rejected_docs
 
 # =====================================================================
-# 6. 從 S3 讀取所有已處理案件
+# 6. 從 S3 讀取所有已處理案件 (相容舊版 JSON 欄位避免 KeyError)
 # =====================================================================
 def load_all_cases_from_s3(s3, bucket):
     cases = []
@@ -352,12 +352,29 @@ def load_all_cases_from_s3(s3, bucket):
             key = obj["Key"]
             if key.endswith(".json"):
                 body = s3.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8")
-                cases.append(json.loads(body))
+                data = json.loads(body)
+                if not isinstance(data, dict):
+                    continue
+                # 自動相容舊版 JSON 欄位，防止 KeyError
+                data.setdefault("case_id", key.split("/")[-1].replace(".json", ""))
+                data.setdefault("applicant_name", data.get("name", "舊版測試案件"))
+                data.setdefault("applicant_id", data.get("id_number", "N/A"))
+                data.setdefault("declared_salary", data.get("input_salary", 0))
+                data.setdefault("verified_salary", data.get("extracted_salary", 0))
+                data.setdefault("loan_amount", data.get("loan_amt", 0))
+                data.setdefault("dbr_max_limit", data["verified_salary"] * DBR_MULTIPLIER)
+                data.setdefault("valid_doc_count", len(data.get("documents", [])))
+                data.setdefault("min_confidence", data.get("confidence", 0.90))
+                data.setdefault("avg_confidence", data.get("confidence", 0.90))
+                data.setdefault("routing_status", data.get("status", "NEED_MANUAL_REVIEW"))
+                data.setdefault("risk_level", "MEDIUM")
+                data.setdefault("alerts", [])
+                data.setdefault("documents", [])
+                cases.append(data)
         cases.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
     except Exception as e:
         st.error(f"讀取 S3 案件列表失敗：{e}")
     return cases
-
 # =====================================================================
 # 7. 主介面與側邊欄渲染
 # =====================================================================
