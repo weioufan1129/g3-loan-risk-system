@@ -3,4 +3,5 @@ boto3
 pillow
 numpy
 pandas
+opencv-python-headless
 rapidocr-onnxruntime
