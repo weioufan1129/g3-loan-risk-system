@@ -3,13 +3,14 @@ import re
 import json
 import uuid
 import io
+from collections import Counter
 from datetime import datetime
 import streamlit as st
 import boto3
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import ClientError
 import numpy as np
 import pandas as pd
-from PIL import Image, ImageFilter
+from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 
 # =====================================================================
@@ -22,7 +23,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-CONFIDENCE_THRESHOLD = 0.85   # 全專案統一信心度直通門檻 (謹慎版提升至 85%)
+CONFIDENCE_THRESHOLD = 0.85   # 全專案統一信心度直通門檻 (85%)
 SHARPNESS_THRESHOLD = 35.0    # 影像清晰度最低門檻
 MIN_RESOLUTION = (400, 250)   # 最低解析度門檻
 DBR_MULTIPLIER = 22           # 金管會無擔保債務 DBR 22 倍上限
@@ -83,7 +84,6 @@ def check_image_quality(pil_img):
 
     gray = pil_img.convert("L")
     arr = np.asarray(gray, dtype=np.float32)
-    # 計算拉普拉斯/梯度變異數評估邊緣清晰度
     gx = np.diff(arr, axis=1)
     gy = np.diff(arr, axis=0)
     sharpness = float(np.var(gx) + np.var(gy))
@@ -94,7 +94,32 @@ def check_image_quality(pil_img):
     return True, round(sharpness, 2), "畫質通過"
 
 # =====================================================================
-# 4. 真實 OCR 文字辨識 + 謹慎版信心度 + 跨欄位交叉稽核
+# 4. OCR 文字正規化與身分證容錯抽取
+# =====================================================================
+def normalize_ocr_text(text):
+    """消除空格、全形空格與連字號並轉大寫，避免 OCR 切字導致比對失敗"""
+    if not text:
+        return ""
+    return text.replace(" ", "").replace(" ", "").replace("-", "").strip().upper()
+
+def extract_tw_id(clean_text):
+    """容錯抽取台灣 10 碼身分證字號（修正首碼英文字母被 OCR 誤判為數字的情況）"""
+    # 1. 標準 10 碼台灣身分證格式
+    m = re.search(r"[A-Z][1289]\d{8}", clean_text)
+    if m:
+        return m.group(0)
+
+    # 2. 常見首碼 OCR 誤判修復 (如 0->O, 1->I, 8->B, 5->S)
+    m_fuzzy = re.search(r"[0185][12]\d{8}", clean_text)
+    if m_fuzzy:
+        raw = m_fuzzy.group(0)
+        fix_map = {"0": "O", "1": "I", "8": "B", "5": "S"}
+        return fix_map.get(raw[0], raw[0]) + raw[1:]
+
+    return None
+
+# =====================================================================
+# 5. 真實 OCR 文字辨識 + 謹慎版信心度 + 跨欄位交叉稽核
 # =====================================================================
 def analyze_single_document(pil_img, fname, sharpness, applicant_name, applicant_id, declared_salary):
     ocr = get_ocr_engine()
@@ -113,6 +138,7 @@ def analyze_single_document(pil_img, fname, sharpness, applicant_name, applicant
             "is_part_time": False,
             "doc_id_found": None,
             "doc_name_found": False,
+            "doc_id_matched": False,
             "penalties": ["OCR 未能抽取任何有效文字"]
         }
 
@@ -120,50 +146,49 @@ def analyze_single_document(pil_img, fname, sharpness, applicant_name, applicant
     key_confs = []
     penalties = []
 
+    clean_input_name = normalize_ocr_text(applicant_name)
+    clean_input_id = normalize_ocr_text(applicant_id)
+
     for box, text, conf in ocr_result:
         conf = float(conf)
         all_texts.append(text)
         # 僅採計核心關鍵欄位的 OCR 信心分數，避免被版頭/免責聲明雜訊拉高平均
-        if any(k in text for k in ["姓名", "戶名", "身分證", "薪", "入帳", "給付", "投保", "金額", "餘額", applicant_name[:1]]):
+        if any(k in text for k in ["姓名", "戶名", "身分證", "薪", "入帳", "給付", "投保", "金額", "餘額"]) or (
+            clean_input_name and clean_input_name[:1] in text
+        ):
             key_confs.append(conf)
 
     full_text = " ".join(all_texts)
+    clean_text = normalize_ocr_text(full_text)
 
-    # --- A. 自動辨識文件類型 (不再依賴檔名) ---
+    # --- A. 自動辨識文件類型 ---
     doc_types = []
-    if any(k in full_text for k in ["薪資轉帳", "活期儲蓄", "存入金額", "帳戶餘額", "存摺"]):
+    if any(k in clean_text for k in ["薪資轉帳", "活期儲蓄", "存入金額", "帳戶餘額", "存摺"]):
         doc_types.append("薪轉存摺入帳明細")
-    if any(k in full_text for k in ["扣繳暨免扣繳憑單", "扣繳憑單", "給付總額", "薪資所得"]):
+    if any(k in clean_text for k in ["扣繳暨免扣繳憑單", "扣繳憑單", "給付總額", "薪資所得"]):
         doc_types.append("年度各類所得扣繳憑單")
-    if any(k in full_text for k in ["勞工保險", "被保險人", "投保資料表", "投保薪資"]):
+    if any(k in clean_text for k in ["勞工保險", "被保險人", "投保資料表", "投保薪資"]):
         doc_types.append("勞保投保薪資明細")
 
     doc_type_str = " + ".join(doc_types) if doc_types else "一般財力證明文件"
 
-    # --- B. 抽取文件內真實身分證字號與姓名比對 ---
-    clean_text_no_space = full_text.replace(" ", "")
-    id_matches = re.findall(r"[A-Z][12]\d{8}", clean_text_no_space)
-    doc_id_found = id_matches[0] if id_matches else None
-    doc_name_found = (applicant_name in clean_text_no_space) if applicant_name else False
+    # --- B. 抽取文件內真實身分證字號與姓名比對 (嚴格核對) ---
+    doc_id_found = extract_tw_id(clean_text)
+    doc_name_found = bool(clean_input_name and clean_input_name in clean_text)
+    doc_id_matched = bool(doc_id_found and len(clean_input_id) == 10 and doc_id_found == clean_input_id)
 
     # --- C. 抽取真實月薪金額 ---
-    extracted_salary = 0
-    # 1. 優先尋找「平均換算月薪」或明確月薪入帳金額 (格式如 65,000 或 36,000)
     salary_candidates = []
     for line in all_texts:
-        # 排除帳號或日期干擾，抓取 15,000 ~ 500,000 之間的千分位數字
         nums = [int(n.replace(",", "")) for n in re.findall(r"\b\d{2,3},\d{3}\b", line)]
         for n in nums:
             if 15000 <= n <= 500000:
-                # 若該行包含「給付總額」或「年薪」，除以 13 換算月薪
                 if any(k in line for k in ["給付總額", "年薪"]):
                     salary_candidates.append(int(round(n / 13)))
                 elif not any(k in line for k in ["餘額", "扣繳稅額", "支出", "融資", "自動扣"]):
                     salary_candidates.append(n)
 
     if salary_candidates:
-        # 取出現頻率最高或中位數作為本份文件核實月薪，避免單筆餘額干擾
-        from collections import Counter
         extracted_salary = Counter(salary_candidates).most_common(1)[0][0]
     else:
         extracted_salary = declared_salary
@@ -171,29 +196,29 @@ def analyze_single_document(pil_img, fname, sharpness, applicant_name, applicant
 
     # --- D. 偵測異常負債扣款與部分工時紅旗 ---
     debt_keywords = ["融資", "中租", "裕融", "和潤", "當鋪", "民間借貸", "催收"]
-    matched_debts = [kw for kw in debt_keywords if kw in clean_text_no_space]
+    matched_debts = [kw for kw in debt_keywords if kw in clean_text]
     has_debt = len(matched_debts) > 0
     debt_detail = f"偵測到異常扣款 ({'/'.join(matched_debts)})" if has_debt else "無"
 
-    is_part_time = "部分工時" in clean_text_no_space
+    is_part_time = "部分工時" in clean_text
 
-    # --- E. 謹慎版信心度計算 (木桶原理 + 缺失罰則 + 清晰度扣分) ---
+    # --- E. 謹慎版信心度計算 (木桶原理 + 缺失/不符罰則 + 清晰度扣分) ---
     if key_confs:
         base_conf = 0.65 * min(key_confs) + 0.35 * (sum(key_confs) / len(key_confs))
     else:
         base_conf = min(float(item[2]) for item in ocr_result) * 0.85
         penalties.append("未偵測到核心財力欄位字樣")
 
-    if applicant_name and not doc_name_found:
-        base_conf -= 0.15
+    if not doc_name_found:
+        base_conf -= 0.18
         penalties.append(f"文件內未核對到申貸人姓名 ({applicant_name})")
 
     if not doc_id_found:
-        base_conf -= 0.12
-        penalties.append("未完整辨識 10 碼身分證字號")
-    elif applicant_id and len(applicant_id) == 10 and doc_id_found != applicant_id.upper():
-        base_conf -= 0.20
-        penalties.append(f"文件身分證 ({doc_id_found}) 與申貸人 ({applicant_id}) 不符")
+        base_conf -= 0.15
+        penalties.append("未能完整辨識 10 碼身分證字號")
+    elif not doc_id_matched:
+        base_conf -= 0.25
+        penalties.append(f"文件身分證 ({doc_id_found}) 與表單輸入 ({clean_input_id}) 不符")
 
     if 35.0 <= sharpness < 85.0:
         blur_penalty = round((85.0 - sharpness) / 50.0 * 0.12, 2)
@@ -213,16 +238,20 @@ def analyze_single_document(pil_img, fname, sharpness, applicant_name, applicant
         "is_part_time": is_part_time,
         "doc_id_found": doc_id_found,
         "doc_name_found": doc_name_found,
+        "doc_id_matched": doc_id_matched,
         "penalties": penalties
     }
 
 # =====================================================================
-# 5. 多檔歸戶與跨文件綜合風控初審引擎
+# 6. 多檔歸戶與跨文件綜合風控初審引擎
 # =====================================================================
 def process_applicant_submission(s3, bucket, region, name, id_num, declared_sal, loan_amt, uploaded_files):
     case_id = f"LN-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{str(uuid.uuid4())[:4].upper()}"
     valid_docs = []
     rejected_docs = []
+
+    clean_input_name = name.strip()
+    clean_input_id = normalize_ocr_text(id_num)
 
     for f in uploaded_files:
         file_bytes = f.getvalue()
@@ -233,17 +262,15 @@ def process_applicant_submission(s3, bucket, region, name, id_num, declared_sal,
             rejected_docs.append({"filename": f.name, "reason": msg})
             continue
 
-        # 執行真實 OCR 與欄位交叉核對
         doc_analysis = analyze_single_document(
             pil_img=pil_img,
             fname=f.name,
             sharpness=sharpness,
-            applicant_name=name.strip(),
-            applicant_id=id_num.strip().upper(),
+            applicant_name=clean_input_name,
+            applicant_id=clean_input_id,
             declared_salary=declared_sal
         )
 
-        # 將通過畫質檢測的原始圖片寫入 S3 raw-zone/
         s3_raw_key = f"raw-zone/{case_id}/{f.name}"
         s3.put_object(
             Bucket=bucket,
@@ -257,22 +284,26 @@ def process_applicant_submission(s3, bucket, region, name, id_num, declared_sal,
     if not valid_docs:
         return None, rejected_docs
 
-    # 跨文件指標彙整 (取所有有效文件的最小薪資與最低信心度，採保守核實原則)
     verified_salary = min(d["extracted_salary"] for d in valid_docs)
     min_conf = min(d["confidence"] for d in valid_docs)
     avg_conf = round(sum(d["confidence"] for d in valid_docs) / len(valid_docs), 3)
     dbr_max_limit = verified_salary * DBR_MULTIPLIER
 
-    # 綜合風控預警規則判斷
     alerts = []
 
-    # 規則 1：身分證字號或姓名不一致預警
-    clean_input_id = id_num.strip().upper()
+    # 規則 0：檢核表單輸入的身分證格式是否合法 (1碼英文 + 9碼數字)
+    if not re.match(r"^[A-Z][1289]\d{8}$", clean_input_id):
+        alerts.append(f"INVALID_INPUT_ID: 表單輸入的身分證字號格式異常 ({clean_input_id})，非標準 10 碼格式")
+
+    # 規則 1：嚴格反向核對身分證字號與姓名（只要沒核對成功就一律亮紅燈攔截）
     for d in valid_docs:
-        if d["doc_id_found"] and len(clean_input_id) == 10 and d["doc_id_found"] != clean_input_id:
-            alerts.append(f"IDENTITY_MISMATCH: 附件《{d['filename']}》身分證 ({d['doc_id_found']}) 與申貸人 ({clean_input_id}) 不符，疑為他人證件")
-        if name.strip() and not d["doc_name_found"]:
-            alerts.append(f"NAME_NOT_MATCHED: 附件《{d['filename']}》未核對到申貸人姓名「{name.strip()}」")
+        if not d["doc_id_found"]:
+            alerts.append(f"IDENTITY_UNVERIFIED: 附件《{d['filename']}》未能完整辨識 10 碼身分證字號，無法核實身分")
+        elif d["doc_id_found"] != clean_input_id:
+            alerts.append(f"IDENTITY_MISMATCH: 附件《{d['filename']}》身分證 ({d['doc_id_found']}) 與表單輸入 ({clean_input_id}) 不符")
+
+        if not d["doc_name_found"]:
+            alerts.append(f"NAME_MISMATCH: 附件《{d['filename']}》未核對到申貸人姓名「{clean_input_name}」，疑為他人證件或戶名不符")
 
     # 規則 2：自填月薪與文件核實月薪落差 (> 10%)
     if declared_sal > 0:
@@ -288,7 +319,7 @@ def process_applicant_submission(s3, bucket, region, name, id_num, declared_sal,
     if any(d["has_debt"] for d in valid_docs):
         alerts.append("HIDDEN_DEBT_ALERT: 存摺明細偵測到融資公司固定扣款紀錄，請核算真實月付金與負債比")
 
-    # 規則 5：勞保部分工時 (非全職正職) 預警
+    # 規則 5：勞保部分工時預警
     if any(d["is_part_time"] for d in valid_docs):
         alerts.append("PART_TIME_EMPLOYMENT: 勞保明細顯示為「部分工時」投保，請覆核收入穩定性")
 
@@ -306,12 +337,13 @@ def process_applicant_submission(s3, bucket, region, name, id_num, declared_sal,
         risk_level = "LOW"
     else:
         routing_status = "NEED_MANUAL_REVIEW"
-        risk_level = "HIGH" if len(alerts) >= 2 or any("IDENTITY" in a or "DBR" in a or "DEBT" in a for a in alerts) else "MEDIUM"
+        high_risk_tags = ("IDENTITY", "NAME_MISMATCH", "INVALID_INPUT_ID", "DBR", "DEBT")
+        risk_level = "HIGH" if len(alerts) >= 2 or any(tag in a for a in alerts for tag in high_risk_tags) else "MEDIUM"
 
     case_record = {
         "case_id": case_id,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "applicant_name": name.strip(),
+        "applicant_name": clean_input_name,
         "applicant_id": clean_input_id,
         "declared_salary": declared_sal,
         "verified_salary": verified_salary,
@@ -330,7 +362,6 @@ def process_applicant_submission(s3, bucket, region, name, id_num, declared_sal,
         "reviewer_note": "系統自動初審完成，待專員確認"
     }
 
-    # 寫入 S3 processed-zone/
     s3_json_key = f"processed-zone/{case_id}.json"
     s3.put_object(
         Bucket=bucket,
@@ -342,7 +373,7 @@ def process_applicant_submission(s3, bucket, region, name, id_num, declared_sal,
     return case_record, rejected_docs
 
 # =====================================================================
-# 6. 從 S3 讀取所有已處理案件 (相容舊版 JSON 欄位避免 KeyError)
+# 7. 從 S3 讀取所有已處理案件 (相容舊版 JSON 欄位避免 KeyError)
 # =====================================================================
 def load_all_cases_from_s3(s3, bucket):
     cases = []
@@ -355,7 +386,6 @@ def load_all_cases_from_s3(s3, bucket):
                 data = json.loads(body)
                 if not isinstance(data, dict):
                     continue
-                # 自動相容舊版 JSON 欄位，防止 KeyError
                 data.setdefault("case_id", key.split("/")[-1].replace(".json", ""))
                 data.setdefault("applicant_name", data.get("name", "舊版測試案件"))
                 data.setdefault("applicant_id", data.get("id_number", "N/A"))
@@ -375,8 +405,9 @@ def load_all_cases_from_s3(s3, bucket):
     except Exception as e:
         st.error(f"讀取 S3 案件列表失敗：{e}")
     return cases
+
 # =====================================================================
-# 7. 主介面與側邊欄渲染
+# 8. 主介面與側邊欄渲染
 # =====================================================================
 s3_client, s3_bucket, current_region, conn_err = get_s3_client_and_bucket()
 
@@ -388,7 +419,7 @@ with st.sidebar:
             st.success(f"已連線至 `{s3_bucket}` (`{current_region}`)")
 
     st.markdown("### 👤 申貸人線上進件模擬")
-    st.caption("一位申貸人可一次上傳多份財力證明，系統將自動執行 OCR 文字抽取、身分證比對與跨文件風控初審：")
+    st.caption("一位申貸人可一次上傳多份財力證明，系統將自動執行 OCR 文字抽取、身分證與姓名比對及跨文件風控初審：")
 
     in_name = st.text_input("1. 申貸人姓名", value="王志明")
     in_id = st.text_input("2. 身分證字號 (10碼完整比對)", value="A123456789")
@@ -507,6 +538,7 @@ with right_col:
             "檔名": d["filename"],
             "文件類型": d["doc_type"],
             "識別身分證": d.get("doc_id_found") or "未辨識",
+            "姓名核對": "✅ 相符" if d.get("doc_name_found") else "❌ 不符",
             "單檔識別月薪": f"${d['extracted_salary']:,}",
             "謹慎信心度": f"{int(d['confidence']*100)}%",
             "異常扣款": d.get("debt_detail", "無")
