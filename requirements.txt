@@ -1,5 +1,6 @@
 streamlit
+boto3
 pillow
 numpy
 pandas
-boto3
+rapidocr-onnxruntime
